@@ -9,8 +9,9 @@ from pathlib import Path
 
 from render import render
 from sources import inspect, extract, crop, _sha, _save, _pdf
+from science import audit_science, evidence_page, references, compatible
 
-VERSION = 'weekly-skill-offline-0.3'
+VERSION = 'weekly-skill-offline-0.4'
 
 
 def write_text(shape, value, size):
@@ -85,16 +86,61 @@ def measure(shape, minimum, report):
     return info
 
 
-def references(text):
-    found = set()
-    for label, number in re.findall(r'(图|表|\bfig(?:ure)?|\btable)\.?\s*([sS]?\d+[a-zA-Z]?)', text, re.I):
-        found.add(('图' if label == '图' or label.lower().startswith('fig') else '表') + number.upper())
-    return found
+def _hidden(shape):
+    from layout_audit import _TRUE
+    return any(n.get('hidden') in _TRUE for n in shape._element.xpath('./*/p:cNvPr'))
 
 
-def evidence_page(locator):
-    match = re.search(r'(?:物理页|physical\s+page|pdf\s+page)\s*[:：]?\s*(\d+)', str(locator), re.I)
-    return int(match.group(1)) if match else None
+def expand_body(slide, prs, candidates, number, minimum, report=None):
+    from pptx.util import Pt
+    changes = []
+    fixed = None
+    for shape in candidates:
+        errors = []
+        metric = measure(shape, minimum, lambda kind, **kw: errors.append(kind))
+        if errors != ['text_overflow_height'] or shape.is_placeholder or shape.rotation:
+            continue
+        for other in slide.shapes:
+            if other.shape_id == shape.shape_id or _hidden(other):
+                continue
+            if None in (other.left, other.top, other.width, other.height) or other.rotation:
+                errors.append('unknown_geometry')
+                break
+            overlaps = (shape.left < other.left + other.width and shape.left + shape.width > other.left
+                        and shape.top < other.top + other.height and shape.top + shape.height > other.top)
+            if overlaps:
+                errors.append('geometry_overlap')
+                break
+        if len(errors) != 1:
+            continue
+        if fixed is None:
+            try:
+                from layout_audit import obstacles
+                fixed = list(obstacles(slide, prs))
+            except Exception as exc:
+                if report is None:
+                    raise
+                report('repair_incomplete', check='obstacles', shape_id=shape.shape_id, detail=str(exc))
+                return changes
+        frame = shape.text_frame
+        height = Pt(metric['estimated_pt'][1] + 5) + frame.margin_top + frame.margin_bottom
+        x, y, right, bottom = shape.left, shape.top, shape.left + shape.width, shape.top + height
+        if min(x, y) < 0 or right > prs.slide_width or bottom + Pt(12) > prs.slide_height:
+            continue
+        occupied = list(fixed)
+        for other in slide.shapes:
+            if other.shape_id == shape.shape_id or _hidden(other):
+                continue
+            if None in (other.left, other.top, other.width, other.height) or other.rotation:
+                break
+            occupied.append((other.left, other.top, other.left + other.width, other.top + other.height))
+        else:
+            if any(x < c and right > a and y < d and bottom + Pt(3) > b for a, b, c, d in occupied):
+                continue
+            changes.append({'action': 'expand_body', 'page': number, 'shape_id': shape.shape_id,
+                            'before_pt': shape.height.pt, 'after_pt': height / 12700})
+            shape.height = height
+    return changes
 
 
 def check_slide(slide, page, rec, prs, minimum, report):
@@ -115,6 +161,8 @@ def check_slide(slide, page, rec, prs, minimum, report):
             rec['placeholders'].append(idx)
             if idx not in valid:
                 report('broken_placeholder_chain', idx=idx)
+        if _hidden(s):
+            continue
         has_text = s.has_text_frame and s.text.strip()
         if not has_text and s.shape_type != MSO_SHAPE_TYPE.PICTURE:
             continue
@@ -139,13 +187,17 @@ def check_slide(slide, page, rec, prs, minimum, report):
         report('missing_notes')
     elif notes.text != page.get('notes'):
         report('notes_mismatch')
-    visible = references('\n'.join(text))
-    cited = references('\n'.join(e.get('locator', '') for e in page.get('evidence', [])))
-    for ref in sorted(visible - cited):
+    rec['visible_text'] = '\n'.join(text)
+    rec['notes'] = notes.text if notes else ''
+    visible = references(rec['visible_text'])
+    cited = set()
+    for entry in page.get('evidence', []):
+        cited.update(references(entry.get('locator')))
+    for ref in sorted(r for r in visible if not compatible(r, cited)):
         report('uncited_figure_table_reference', reference=ref)
     for f in page.get('figures', []):
         ref = references(f.get('ref', ''))
-        if not ref or not ref <= visible & cited:
+        if not ref or not ref <= visible or not all(compatible(r, cited) for r in ref):
             report('figure_reference_mismatch', path=f['path'], reference=f.get('ref'))
 
 
@@ -238,11 +290,11 @@ def _aliases(key):
 # 核心事实字段只能取真实值，不接受计划或契约字段覆盖。
 PROTECTED = {'case_id', 'status', 'run_status', 'runstatus', 'state', 'version', 'artifacts',
              'pptx_path', 'pdf_path', 'pptx_output', 'pdf_output', 'editable_pptx', 'presentation',
-             'slide_count', 'pages', 'pptx', 'pdf', 'main_result'}
+             'slide_count', 'pages', 'pptx', 'pdf', 'main_result', 'input_id'}
 STATUS_ALIASES = {'status', 'run_status', 'runstatus', 'state'}
 
 
-def map_contract(contract, result, explicit, issues):
+def _contract_specs(contract):
     # 原样保留字段名；支持直接字段表、字段列表和常见的对象结构声明。
     specs = contract
     if isinstance(contract, dict):
@@ -251,6 +303,11 @@ def map_contract(contract, result, explicit, issues):
             specs = contract.get('required', [])
     if isinstance(specs, list):
         specs = {v if isinstance(v, str) else v.get('name', v.get('field')): v if isinstance(v, dict) else {} for v in specs}
+    return specs
+
+
+def map_contract(contract, result, explicit, issues, *, rendered=None):
+    specs = _contract_specs(contract)
     if not isinstance(specs, dict):
         issues.append({'kind': 'unsupported_contract'})
         return
@@ -264,7 +321,7 @@ def map_contract(contract, result, explicit, issues):
               'change_log': result['change_record'], 'change_records': result['change_record'],
               'rendering': result['render'], 'render_record': result['render'],
               'limitations': result['uncertainty'], 'skill_version': VERSION, 'input_id': result['case_id']}
-    real = {'case_id': result['case_id'], 'status': result['status'], 'run_status': result['status'],
+    real = {'case_id': result['case_id'], 'input_id': result['case_id'], 'status': result['status'], 'run_status': result['status'],
             'runstatus': result['status'], 'state': result['status'], 'version': result['version'],
             'artifacts': result['artifacts'], 'main_result': result['main_result'],
             'pptx': paths['pptx'], 'pptx_path': paths['pptx'], 'pptx_output': paths['pptx'],
@@ -278,12 +335,14 @@ def map_contract(contract, result, explicit, issues):
                 return real[alias]
         return None
 
+    reserved = PROTECTED | set(values)
     for key, value in explicit.items():
-        if _aliases(key) & PROTECTED:
+        if _aliases(key) & reserved:
             # 试图覆盖核心事实时记录问题，不静默忽略，也不写入伪造值。
             issues.append({'kind': 'protected_field_override_rejected', 'field': key})
         else:
             result[key] = value
+    status_specs = {}
     for key, spec in specs.items():
         if not isinstance(key, str) or not key:
             issues.append({'kind': 'invalid_contract_field'})
@@ -291,7 +350,10 @@ def map_contract(contract, result, explicit, issues):
         name = re.sub(r'_(path|file)$', '', _normalize(key))
         if key not in result:
             # 核心字段一律取真实值，其余字段才允许由 result_fields 补充。
-            result[key] = real_value(key) if _aliases(key) & PROTECTED else explicit.get(key, values.get(name))
+            result[key] = real_value(key) if _aliases(key) & PROTECTED else values.get(name, values.get(key.lower()))
+        if _aliases(key) & STATUS_ALIASES:
+            status_specs[key] = spec
+            continue
         value = result.get(key)
         field_spec = spec if isinstance(spec, dict) else {'type': spec}
         expected = field_spec.get('type')
@@ -306,9 +368,22 @@ def map_contract(contract, result, explicit, issues):
             if key not in specs or result.get(key) is None:
                 issues.append({'kind': 'missing_required_contract_field', 'field': key})
 
+    # 先依据所有非状态检查和导出结果确定候选值，再验证所有状态别名。
+    candidate = 'complete' if rendered is True and not issues else 'partial'
+    for key, spec in status_specs.items():
+        if not _contract_value_valid(candidate, spec):
+            field = spec if isinstance(spec, dict) else {'type': spec}
+            issues.append({'kind': 'contract_type_mismatch', 'field': key, 'expected': field.get('type'),
+                           'enum': field.get('enum'), 'actual': candidate})
+    status = 'partial' if rendered is not None and issues else candidate
+    for key in result:
+        if _aliases(key) & STATUS_ALIASES:
+            result[key] = status
+
 
 def _build(plan_path, out):
     from pptx import Presentation
+    from layout_audit import audit_layout
     from pptx.util import Inches
 
     plan_path, out = Path(plan_path).resolve(), Path(out).resolve()
@@ -397,12 +472,15 @@ def _build(plan_path, out):
                 write_text(s, slots.pop(key), page.get('title_font_size', 28) if is_title else size)
         if slots:
             report('missing_slots', indices=list(slots))
+        candidates = []
         for box in page.get('boxes', []):
             if min(box['w'], box['h']) <= 0:
                 report('invalid_box', box=box)
                 continue
             shape = slide.shapes.add_textbox(*(Inches(box[k]) for k in 'xywh'))
             write_text(shape, box['text'], box.get('font_size', size))
+            if box.get('role', 'body') == 'body' and not box.get('locked') and not constraints.get('fixed_geometry'):
+                candidates.append(shape)
         for f in page.get('figures', []):
             path = source(f['path'], 'image')
             if not path.is_file():
@@ -412,6 +490,7 @@ def _build(plan_path, out):
                 rec['figures'].append(picture(slide, f, path))
             except (OSError, ValueError, KeyError) as exc:
                 report('bad_image', path=str(path), detail=str(exc))
+        rec['repairs'] = expand_body(slide, prs, candidates, number, constraints.get('min_font_pt', 12), report)
         if page.get('notes'):
             frame = slide.notes_slide.notes_text_frame
             if frame is not None:
@@ -445,6 +524,12 @@ def _build(plan_path, out):
         writer.writerow(keys)
         for e in evidence:
             writer.writerow(['; '.join(map(str, e[k])) if isinstance(e.get(k), list) else e.get(k, '') for k in keys])
+    for audit, args in [(audit_layout, (saved, pages, records, issues)),
+                        (audit_science, (pages, records, root, issues))]:
+        try:
+            audit(*args)
+        except Exception as exc:
+            issues.append({'kind': 'audit_incomplete', 'check': audit.__name__, 'detail': str(exc)})
     exported = render(pptx, out, issues)
     paths = {key: str(out / filename) for key, filename in {
         'pptx': pptx.name, 'template': 'template.json', 'plan': 'plan.used.json', 'run': 'run.json',
@@ -453,7 +538,7 @@ def _build(plan_path, out):
         paths['start'] = str(out / 'start.json')
     paths['pdf'] = exported['pdf']
     paths['previews'] = [str(out / 'previews' / f'page-{i:03d}.png') for i in range(1, exported['pdf_pages'] + 1)]
-    changes = rows + plan.get('changes', [])
+    changes = rows + plan.get('changes', []) + [fix for rec in records for fix in rec['repairs']]
     if not changes:
         changes = [{'action': 'build', 'new_pages': list(range(1, len(pages) + 1))}]
     result = {'case_id': case_id, 'status': 'partial', 'version': VERSION, 'artifacts': paths,
@@ -462,16 +547,11 @@ def _build(plan_path, out):
               'slides': records, 'render': exported, 'uncertainty': list(plan.get('uncertainty', [])),
               'change_record': changes, 'deleted_pages': deleted, 'issues': issues}
     contract = case.get('output_contract', plan.get('output_contract', {}))
-    map_contract(contract, result, plan.get('result_fields', {}), issues)
-    if not issues and exported['status'] == 'rendered':
-        result['status'] = 'complete'
-    else:
+    map_contract(contract, result, plan.get('result_fields', {}), issues, rendered=exported['status'] == 'rendered')
+    if result['status'] != 'complete':
         result['uncertainty'].append({'kind': 'preflight', 'issues': issues})
-    for key in result:
-        if _aliases(key) & STATUS_ALIASES:
-            result[key] = result['status']
     _save(out / 'preflight.json', {'status': 'issues' if issues else 'pass', 'issues': issues, 'slides': records,
-                                   'scope': '本次生成的可见文本和图片的轴对齐矩形及字号估算，不含母版装饰、旋转或组。'})
+                                   'scope': '版式与装饰矩形、字号估算、来源核对及导出检查。仍需逐页核对科学语义和视觉效果。'})
     _save(out / 'run.json', {'version': VERSION, 'time_utc': datetime.now(timezone.utc).isoformat(),
                              'sources': result['sources'], 'plan': str(plan_path), 'plan_sha256': _sha(plan_path),
                              'template_sha256': inventory['sha256'], 'pptx_sha256': _sha(pptx),
@@ -486,10 +566,21 @@ def build(plan_path, out):
     except Exception as exc:
         out.mkdir(parents=True, exist_ok=True)
         status = 'failed'
+        # 失败时只引用当前计划，避免沿用上一次成功运行的产物和证据。
+        case_id, contract = None, {}
         try:
-            partial = json.loads((out / 'result.json').read_text(encoding='utf-8'))
-        except Exception:
-            partial = {'case_id': None, 'version': VERSION, 'artifacts': {}, 'main_result':
+            path = Path(plan_path).resolve()
+            plan = json.loads(path.read_text(encoding='utf-8-sig'))
+            case_id = plan.get('case_id')
+            contract = plan.get('output_contract', {})
+            if plan.get('case'):
+                case_path = Path(plan.get('base_dir', path.parent)) / plan['case']
+                case = json.loads(case_path.read_text(encoding='utf-8-sig'))
+                case_id = case.get('case_id', case_id)
+                contract = case.get('output_contract', contract)
+        except (ValueError, OSError, AttributeError, TypeError):
+            pass
+        partial = {'case_id': case_id, 'version': VERSION, 'artifacts': {}, 'main_result':
                        {'pptx': None, 'pdf': None, 'pages': 0}, 'sources': [], 'page_evidence': [],
                        'slides': [], 'render': {'status': 'unavailable', 'pdf': None, 'pdf_pages': 0,
                                                 'engine': None, 'fonts': []}, 'uncertainty': [],
@@ -497,9 +588,14 @@ def build(plan_path, out):
         partial['status'] = status
         partial['issues'] = partial.get('issues', []) + [{'kind': 'build_failed', 'detail': str(exc)}]
         partial['uncertainty'] = partial.get('uncertainty', []) + [{'kind': 'build_failed'}]
-        for key in list(partial):
-            if _aliases(key) & STATUS_ALIASES:
-                partial[key] = status
+        try:
+            specs = _contract_specs(contract)
+        except (AttributeError, TypeError):
+            specs = {}
+        if isinstance(specs, dict):
+            for key in specs:
+                if isinstance(key, str) and _aliases(key) & STATUS_ALIASES:
+                    partial[key] = status
         return _save(out / 'result.json', partial)
 
 
